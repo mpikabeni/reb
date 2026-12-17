@@ -17,10 +17,6 @@ Variables d'environnement :
   TELEGRAM_TOKEN, TELEGRAM_CHAT_ID   (obligatoires)
   CHECK_INTERVAL   secondes entre deux vérifications RSS (défaut 300)
   TIMEZONE         défaut Africa/Brazzaville
-  ANILIST          1 (défaut) = planning automatique depuis AniList, 0 = désactivé
-  MIN_POPULARITY   seuil de popularité AniList (défaut 5000)
-  SYNC_HOURS       heures entre deux synchros (défaut 6)
-  DATA_DIR         dossier de la base (défaut : dossier du script)
 
 Lancement :
   pip install feedparser requests tzdata
@@ -32,7 +28,6 @@ import json
 import os
 import re
 import sqlite3
-import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -40,7 +35,6 @@ from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
@@ -53,23 +47,12 @@ except Exception:  # Windows sans le paquet tzdata : Brazzaville = UTC+1 toute l
     TZ = timezone(timedelta(hours=1))
 TZ_CITY = TZ_NAME.split("/")[-1].replace("_", " ")
 
-# DATA_DIR : dossier où sont gardés bot.db, feeds.txt et seen.json
-# (sur Render : le point de montage du disque persistant, ex. /data)
-BASE_DIR = Path(os.environ.get("DATA_DIR") or Path(__file__).parent)
-try:
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
-except OSError:  # dossier inaccessible (ex. DATA_DIR sans disque) : on reste dans le projet
-    print(f"[!] DATA_DIR={BASE_DIR} inaccessible, utilisation du dossier du bot.")
-    BASE_DIR = Path(__file__).parent
+BASE_DIR = Path(__file__).parent
 DB_FILE = BASE_DIR / "bot.db"
 FEEDS_FILE = BASE_DIR / "feeds.txt"
+SOURCES_FILE = BASE_DIR / "sources.json"
 SEEN_FILE = BASE_DIR / "seen.json"
 API = f"https://api.telegram.org/bot{TOKEN}"
-
-ANILIST_ON = os.environ.get("ANILIST", "1") != "0"          # synchro automatique du planning
-MIN_POPULARITY = int(os.environ.get("MIN_POPULARITY", "5000"))  # filtre les séries peu connues
-SYNC_EVERY = int(os.environ.get("SYNC_HOURS", "6")) * 3600
-ANILIST_URL = "https://graphql.anilist.co"
 
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet",
@@ -145,95 +128,6 @@ def init_db():
             total         INTEGER,            -- nombre total d'épisodes (optionnel)
             langs         TEXT    NOT NULL    -- fr, intl ou fr,intl
         )""")
-
-
-SEED_FILE = Path(__file__).parent / "series.json"
-
-
-def seed_db():
-    """Base vide (ex. redémarrage sur Render) : recharge les séries depuis series.json du projet."""
-    if not SEED_FILE.exists() or rows("SELECT COUNT(*) AS c FROM series")[0]["c"]:
-        return
-    for it in json.loads(SEED_FILE.read_text(encoding="utf-8")):
-        execute(
-            "INSERT INTO series (kind, title, start_date, air_time, season, start_episode, total, langs) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (it["kind"], it["title"], it["start_date"], it.get("air_time", "00:00"),
-             it.get("season", 1), it.get("start_episode", 1), it.get("total"), it.get("langs", "intl")),
-        )
-    print("Séries rechargées depuis series.json")
-
-
-def export_text():
-    r = rows("SELECT kind,title,start_date,air_time,season,start_episode,total,langs FROM series ORDER BY id")
-    data = [dict(x) for x in r]
-    return ("<b>📦 Sauvegarde</b>\nCopie ce texte dans <code>series.json</code> de ton projet "
-            "(GitHub) pour que les séries survivent à un redémarrage :\n\n"
-            f"<pre>{html.escape(json.dumps(data, ensure_ascii=False, indent=1))}</pre>")
-
-
-def init_airing():
-    execute("""
-        CREATE TABLE IF NOT EXISTS airing (
-            media_id   INTEGER NOT NULL,
-            episode    INTEGER NOT NULL,
-            air_ts     INTEGER NOT NULL,   -- timestamp UTC
-            title      TEXT    NOT NULL,
-            popularity INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (media_id, episode)
-        )""")
-
-
-AIRING_QUERY = """
-query ($from: Int, $to: Int, $page: Int) {
-  Page(page: $page, perPage: 50) {
-    pageInfo { hasNextPage }
-    airingSchedules(airingAt_greater: $from, airingAt_lesser: $to, sort: TIME) {
-      airingAt episode
-      media { id format countryOfOrigin isAdult popularity title { romaji english } }
-    }
-  }
-}"""
-
-
-def sync_anilist(days=8):
-    """Télécharge les sorties des prochains jours depuis AniList. Retourne le nombre gardé."""
-    start = int(datetime.combine(today(), datetime.min.time(), TZ).timestamp())
-    end = start + days * 86400
-    items, page = [], 1
-    while page <= 8:
-        r = requests.post(ANILIST_URL, timeout=20, json={
-            "query": AIRING_QUERY, "variables": {"from": start - 1, "to": end, "page": page}})
-        r.raise_for_status()
-        data = r.json()["data"]["Page"]
-        items += data["airingSchedules"]
-        if not data["pageInfo"]["hasNextPage"]:
-            break
-        page += 1
-        time.sleep(2)
-
-    keep = []
-    for it in items:
-        m = it["media"]
-        if (m["format"] in ("TV", "TV_SHORT", "ONA") and m["countryOfOrigin"] == "JP"
-                and not m["isAdult"] and (m["popularity"] or 0) >= MIN_POPULARITY):
-            title = m["title"].get("english") or m["title"].get("romaji") or "?"
-            keep.append((m["id"], it["episode"], it["airingAt"], title, m["popularity"] or 0))
-
-    con = _connect()
-    try:
-        with con:
-            con.execute("DELETE FROM airing WHERE air_ts >= ?", (start,))
-            con.executemany("INSERT OR REPLACE INTO airing VALUES (?, ?, ?, ?, ?)", keep)
-    finally:
-        con.close()
-    return len(keep)
-
-
-def api_releases_on(d):
-    a = datetime.combine(d, datetime.min.time(), TZ)
-    return rows("SELECT * FROM airing WHERE air_ts >= ? AND air_ts < ? ORDER BY air_ts, title",
-                (int(a.timestamp()), int((a + timedelta(days=1)).timestamp())))
 
 
 def episode_on(s, d):
@@ -329,13 +223,13 @@ def register_commands():
         {"command": "semaine", "description": "Résumé des 7 prochains jours"},
         {"command": "nouveautes", "description": "Prochaines sorties"},
         {"command": "catalogue", "description": "Séries enregistrées"},
-        {"command": "sync", "description": "Mettre à jour le planning (AniList)"},
-        {"command": "export", "description": "Sauvegarder les séries (series.json)"},
         {"command": "ajouter", "description": "Ajouter une série"},
         {"command": "supprimer", "description": "Supprimer une série"},
         {"command": "add", "description": "Ajouter un flux RSS"},
         {"command": "remove", "description": "Retirer un flux RSS"},
         {"command": "list", "description": "Lister les flux RSS"},
+        {"command": "sources", "description": "Voir Tsundere-Raws, Erai-Raws et Thonsub"},
+        {"command": "setsource", "description": "Configurer une source RSS"},
     ]
     try:
         requests.post(f"{API}/setMyCommands", json={"commands": cmds}, timeout=15)
@@ -348,23 +242,7 @@ def register_commands():
 def day_view(d, page=0):
     """Retourne (texte, clavier). Avec page=None : texte complet sans boutons."""
     rel = releases_on(d)
-    # Une entrée par langue (VF 🇫🇷 puis VOSTFR 🌐), comme sur le bot Crunchyroll
-    animes = []
-    for s, e in rel:
-        if s["kind"] != "anime":
-            continue
-        for lg in s["langs"].split(","):
-            if lg in LANG_FLAGS:
-                animes.append({"time": s["air_time"], "title": s["title"], "season": s["season"],
-                               "ep": e, "lang": lg, "cb": f"dt:{s['id']}:{e}"})
-    known = {x["title"].lower() for x in animes}
-    for a in api_releases_on(d):  # sorties venant d'AniList (VOSTFR par défaut)
-        if a["title"].lower() in known:
-            continue
-        animes.append({"time": datetime.fromtimestamp(a["air_ts"], TZ).strftime("%H:%M"),
-                       "title": a["title"], "season": None, "ep": a["episode"], "lang": "intl",
-                       "cb": f"da:{a['media_id']}:{a['episode']}"})
-    animes.sort(key=lambda x: (x["time"], x["title"].lower(), x["lang"] != "fr"))
+    animes = [(s, e) for s, e in rel if s["kind"] == "anime"]
     mangas = [(s, e) for s, e in rel if s["kind"] == "manga"]
 
     if page is None:
@@ -379,27 +257,28 @@ def day_view(d, page=0):
     lines = [f"<b>📅 {JOURS[d.weekday()].capitalize()} {d.day} {MOIS[d.month - 1]}</b>{suffix}",
              f"🌍 <i>Heure de {tz_label()}</i>", ""]
 
-    for x in chunk:
-        saison = f"Saison {x['season']} · " if x["season"] else ""
-        lines.append(f"🕐 <b>{fmt_time(x['time'])}</b> : {html.escape(x['title'])}  "
-                     f"{saison}Épisode {x['ep']} {LANG_FLAGS[x['lang']]}")
+    for s, e in chunk:
+        lines.append(f"🕐 <b>{fmt_time(s['air_time'])}</b> : {html.escape(s['title'])}  "
+                     f"Saison {s['season']} · Épisode {e} {flags(s['langs'])}")
         lines.append("")
-    if page == pages - 1:
+    if page == 0:
         for s, e in mangas:
             lines.append(f"📖 <b>{html.escape(s['title'])}</b> · Chapitre {e}")
-            lines.append("")
     if not animes and not mangas:
         lines.append("😴 Aucune sortie prévue ce jour-là.")
     text = "\n".join(lines).strip()
 
+    if page is None or pages == 1 and False:
+        return text, None
+
     kb = []
-    # Un bouton par entrée : bleu = VF, vert = VOSTFR
-    for x in chunk:
-        label = f"🕐{fmt_time(x['time'])} {x['title']} {LANG_FLAGS[x['lang']]}"
+    # Un bouton par épisode : bleu si disponible en VF, vert sinon
+    for s, e in chunk:
+        label = f"🕐{fmt_time(s['air_time'])} {s['title']} {flags(s['langs'])}"
         if len(label) > 40:
             label = label[:39] + "…"
-        style = "primary" if x["lang"] == "fr" else "success"
-        kb.append([{"text": label, "callback_data": x["cb"], "style": style}])
+        style = "primary" if "fr" in s["langs"].split(",") else "success"
+        kb.append([{"text": label, "callback_data": f"dt:{s['id']}:{e}", "style": style}])
 
     # Pagination
     if pages > 1:
@@ -446,17 +325,6 @@ def detail_text(sid, ep):
     lines.append(f"Diffusion : {JOURS[sd.weekday()]} à {fmt_time(s['air_time'])}")
     lines.append(f"Langues : {langs}")
     return "\n".join(lines)[:200]
-
-
-def detail_api(mid, ep):
-    r = rows("SELECT * FROM airing WHERE media_id=? AND episode=?", (mid, ep))
-    if not r:
-        return "Sortie introuvable (planning mis à jour ?)."
-    a = r[0]
-    dt = datetime.fromtimestamp(a["air_ts"], TZ)
-    return (f"{a['title']}\nÉpisode {ep}\n"
-            f"Diffusion : {JOURS[dt.weekday()]} {dt.day} {MOIS[dt.month - 1]} à {fmt_time(dt.strftime('%H:%M'))}\n"
-            f"({tz_label()})\nSource : AniList")[:200]
 
 
 def week_texts():
@@ -618,13 +486,13 @@ def entry_id(entry):
     return entry.get("id") or entry.get("link") or entry.get("title")
 
 
-def check_feed(feed_url, seen):
+def check_feed(feed_url, seen, source_label=None):
     parsed = feedparser.parse(feed_url)
     if parsed.bozo and not parsed.entries:
         print(f"[!] Flux illisible : {feed_url}")
         return
 
-    feed_title = html.escape(parsed.feed.get("title", feed_url))
+    feed_title = html.escape(source_label or parsed.feed.get("title", feed_url))
     known = set(seen.get(feed_url, []))
     first_run = feed_url not in seen
     new_entries = [e for e in parsed.entries if entry_id(e) not in known]
@@ -641,14 +509,60 @@ def check_feed(feed_url, seen):
     seen[feed_url] = list(dict.fromkeys(all_ids + list(known)))[:500]
 
 
+# Sources prédéfinies : les URL sont à configurer par l'administrateur.
+# Aucun flux n'est inventé ou activé tant que son adresse n'a pas été fournie.
+SOURCE_NAMES = {
+    "tsundere": "Tsundere-Raws",
+    "erai": "Erai-Raws",
+    "thonsub": "Thonsub",
+}
+
+
+def load_sources():
+    if not SOURCES_FILE.exists():
+        return {}
+    try:
+        data = json.loads(SOURCES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_sources(sources):
+    SOURCES_FILE.write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def sources_text():
+    sources = load_sources()
+    lines = ["<b>📡 Sources RSS prédéfinies</b>"]
+    for key, label in SOURCE_NAMES.items():
+        url = sources.get(key)
+        status = "🟢 Configurée" if url else "⚪ Non configurée"
+        lines.append(f"{status} · <b>{label}</b>")
+    lines += ["", "Configurer : <code>/setsource tsundere URL</code>",
+              "ou <code>/setsource erai URL</code> / <code>/setsource thonsub URL</code>.",
+              "Retirer une URL : <code>/remove tsundere</code> (ou erai / thonsub)."]
+    return "\n".join(lines)
+
+
 def check_all_feeds():
     feeds = load_feeds()
+    sources = load_sources()
     seen = load_seen()
+    # Flux classiques ajoutés avec /add.
     for feed in feeds:
         try:
             check_feed(feed, seen)
         except Exception as exc:  # un flux en panne ne doit pas bloquer les autres
             print(f"[!] Erreur sur {feed} : {exc}")
+    # Sources nommées configurées séparément.
+    for key, feed in sources.items():
+        if key not in SOURCE_NAMES or not isinstance(feed, str) or not feed.startswith(("http://", "https://")):
+            continue
+        try:
+            check_feed(feed, seen, SOURCE_NAMES[key])
+        except Exception as exc:
+            print(f"[!] Erreur sur {SOURCE_NAMES[key]} : {exc}")
     save_seen(seen)
 
 
@@ -661,11 +575,10 @@ HELP = (
     "/nouveautes : prochaines sorties\n"
     "/catalogue : séries enregistrées\n"
     "/ajouter : ajouter une série\n"
-    "/supprimer 3 : supprimer la série n°3\n"
-    "/sync : mise à jour du planning depuis AniList\n"
-    "/export : sauvegarde des séries (series.json)\n\n"
+    "/supprimer 3 : supprimer la série n°3\n\n"
     "<b>Flux RSS</b>\n"
-    "/add url · /remove url · /list"
+    "/add url · /remove url · /list\n"
+    "/sources · /setsource tsundere|erai|thonsub URL"
 )
 
 
@@ -684,13 +597,6 @@ def handle_command(text):
         return week_texts()
     if cmd == "/nouveautes":
         return nouveautes_text()
-    if cmd == "/sync":
-        try:
-            return f"✅ Planning AniList mis à jour : {sync_anilist()} sorties sur 8 jours."
-        except Exception as exc:
-            return f"⚠️ Synchronisation impossible : {html.escape(str(exc))[:200]}"
-    if cmd == "/export":
-        return export_text()
     if cmd == "/catalogue":
         return catalogue_text()
     if cmd == "/ajouter":
@@ -702,6 +608,26 @@ def handle_command(text):
         return "🗑 Série supprimée." if count else "Numéro introuvable."
 
     feeds = load_feeds()
+    sources = load_sources()
+
+    if cmd == "/sources":
+        return sources_text()
+
+    if cmd == "/setsource":
+        fields = arg.split(maxsplit=1)
+        if len(fields) != 2 or fields[0].lower() not in SOURCE_NAMES or not fields[1].startswith(("http://", "https://")):
+            return ("Usage : <code>/setsource tsundere URL</code>\n"
+                    "Sources : tsundere, erai, thonsub.\n"
+                    "L'adresse doit être un flux RSS/Atom public et accessible.")
+        key, url = fields[0].lower(), fields[1].strip()
+        parsed = feedparser.parse(url)
+        if parsed.bozo and not parsed.entries:
+            return "Impossible de lire ce flux. Vérifie l'adresse RSS/Atom et son accessibilité."
+        sources[key] = url
+        save_sources(sources)
+        title = html.escape(parsed.feed.get("title", SOURCE_NAMES[key]))
+        return (f"✅ Source <b>{SOURCE_NAMES[key]}</b> configurée.\n"
+                f"Flux détecté : {title}\nLes prochaines nouveautés seront surveillées.")
 
     if cmd == "/add":
         if not arg.startswith(("http://", "https://")):
@@ -717,16 +643,25 @@ def handle_command(text):
         return f"Flux ajouté : <b>{titre}</b>\nTu seras notifié des prochaines nouveautés."
 
     if cmd == "/remove":
+        key = arg.lower()
+        if key in SOURCE_NAMES and key in sources:
+            del sources[key]
+            save_sources(sources)
+            return f"Source <b>{SOURCE_NAMES[key]}</b> désactivée."
         if arg not in feeds:
-            return "Flux introuvable. Utilise /list pour voir la liste."
+            return "Flux introuvable. Utilise /list ou /sources pour voir les flux."
         feeds.remove(arg)
         save_feeds(feeds)
         return "Flux retiré."
 
     if cmd == "/list":
-        if not feeds:
-            return "Aucun flux pour l'instant. Ajoute-en avec /add suivi de l'adresse du flux."
-        return "Flux suivis :\n" + "\n".join(f"{i}. {html.escape(f)}" for i, f in enumerate(feeds, 1))
+        lines = ["<b>📡 Flux suivis</b>"]
+        for i, f in enumerate(feeds, 1):
+            lines.append(f"{i}. {html.escape(f)}")
+        for key, url in sources.items():
+            if key in SOURCE_NAMES:
+                lines.append(f"• <b>{SOURCE_NAMES[key]}</b> : {html.escape(url)}")
+        return "\n".join(lines) if len(lines) > 1 else "Aucun flux configuré. Utilise /add ou /setsource."
 
     if cmd in ("/start", "/help"):
         return HELP
@@ -750,9 +685,6 @@ def handle_callback(cq):
             elif data.startswith("dt:"):
                 _, sid, ep = data.split(":")
                 answer.update(text=detail_text(int(sid), int(ep)), show_alert=True)
-            elif data.startswith("da:"):
-                _, mid, ep = data.split(":")
-                answer.update(text=detail_api(int(mid), int(ep)), show_alert=True)
             elif data == "x":
                 tg("deleteMessage", {"chat_id": CHAT_ID, "message_id": msg["message_id"]})
         except Exception as exc:  # ex. "message is not modified" quand on reclique sur le même jour
@@ -763,51 +695,17 @@ def handle_callback(cq):
         pass
 
 
-# ---------- Mini serveur web (Render « Web Service ») ----------
-
-class Ping(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"Bot en ligne")
-
-    do_HEAD = do_GET
-
-    def log_message(self, *args):  # pas de bruit dans les logs
-        pass
-
-
-def start_web():
-    port = os.environ.get("PORT")
-    if not port:
-        return
-    srv = HTTPServer(("0.0.0.0", int(port)), Ping)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"Serveur web sur le port {port}")
-
-
 def main():
     if not TOKEN or not CHAT_ID:
         raise SystemExit("Définis TELEGRAM_TOKEN et TELEGRAM_CHAT_ID.")
 
-    start_web()
     init_db()
-    init_airing()
-    seed_db()
     print(f"Bot démarré (fuseau : {tz_label()}).")
     register_commands()
     offset = None
     last_check = 0.0
-    last_sync = 0.0
 
     while True:
-        if ANILIST_ON and time.time() - last_sync >= SYNC_EVERY:
-            last_sync = time.time()
-            try:
-                print(f"AniList : {sync_anilist()} sorties synchronisées.")
-            except Exception as exc:
-                print(f"[!] Synchro AniList : {exc}")
         try:
             for update in get_updates(offset):
                 offset = update["update_id"] + 1
