@@ -191,6 +191,12 @@ async def on_extra(c, m):
     asyncio.create_task(run_job(c, row["chat_id"], row["msg_id"], row["action"], (m, ext.lower())))
 
 
+@app.on_message(filters.private, group=-1)
+async def debug_log(_, m):
+    uid = m.from_user.id if m.from_user else None
+    log.info("Message reçu de user_id=%s (OWNER_ID attendu=%s)", uid, OWNER_ID)
+
+
 async def health(_):
     return web.Response(text="ok")
 
