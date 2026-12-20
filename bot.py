@@ -1,10 +1,13 @@
 import asyncio, json, logging, os, shutil, tempfile, time
 from pathlib import Path
 
+import aiohttp
 import asyncpg
 from aiohttp import web
 from pyrogram import Client, filters, idle
 from pyrogram.types import BotCommand, InlineKeyboardButton as B, InlineKeyboardMarkup as KB
+
+from common import HEAVY_DDL, fetch, fmt, is_heavy, build_args, progress_cb  # noqa: F401
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -15,6 +18,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 DATABASE_URL = os.environ["DATABASE_URL"]
 PORT = int(os.getenv("PORT", "10000"))
+# URL du serveur d'encodage (optionnel). Vide = tout est encodé ici, comme avant.
+WORKER_URL = os.getenv("WORKER_URL", "").rstrip("/")
 
 # Une seule boucle asyncio, créée AVANT le Client (sinon Pyrogram n'en voit pas la même)
 loop = asyncio.new_event_loop()
@@ -45,63 +50,6 @@ def menu(mid: int) -> KB:
         [B("📄 Extraire les sous-titres", f"extsub:{mid}")],
         [B("💬 Ajouter sous-titres", f"subsoft:{mid}"), B("🔥 Incrustés (lent)", f"subhard:{mid}")],
     ])
-
-
-BASE = ["-map_metadata", "0", "-threads", "0"]
-
-
-def build_args(action: str, ext: str) -> list[str]:
-    # Sortie toujours en .mkv : garde les sous-titres, toutes les pistes, copie ultra rapide
-    if action.startswith("c") and action[1:].isdigit():
-        h = int(action[1:])
-        return ["-i", "in.mkv", "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", *BASE,
-                "-vf", f"scale=-2:'min({h},ih)':flags=fast_bilinear", "-pix_fmt", "yuv420p",
-                "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
-                "-c:a", "aac", "-b:a", "96k", "-c:s", "copy", "out.mkv"]
-    if action == "noaudio":      # copie pure, quasi instantané
-        return ["-i", "in.mkv", "-map", "0:v", "-map", "0:s?", "-map", "0:t?", *BASE,
-                "-c", "copy", "out.mkv"]
-    if action == "nosub":        # copie pure, quasi instantané
-        return ["-i", "in.mkv", "-map", "0:v", "-map", "0:a?", "-map", "0:t?", *BASE,
-                "-c", "copy", "out.mkv"]
-    if action == "addaudio":     # vidéo copiée, seul l'audio est encodé
-        return ["-i", "in.mkv", "-i", f"extra{ext}", "-map", "0:v:0", "-map", "1:a:0", "-map", "0:s?",
-                *BASE, "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-c:s", "copy",
-                "-shortest", "out.mkv"]
-    if action == "subsoft":      # copie pure : on ajoute juste la piste (sera s:0)
-        codec = "ass" if ext in (".ass", ".ssa") else "srt"
-        return ["-i", "in.mkv", "-i", f"extra{ext}", "-map", "0:v", "-map", "0:a?", "-map", "1:0",
-                "-map", "0:s?", "-map", "0:t?", *BASE, "-c", "copy", "-c:s:0", codec, "out.mkv"]
-    if action == "subhard":      # réencodage obligatoire
-        return ["-i", "in.mkv", "-vf", f"subtitles=extra{ext}", "-map", "0:v:0", "-map", "0:a?", *BASE,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-c:a", "copy", "out.mkv"]
-    raise ValueError(action)
-
-
-def fmt(sec: float) -> str:
-    return f"{sec:.0f}s" if sec < 60 else f"{int(sec // 60)}min{int(sec % 60):02d}s"
-
-
-def progress_cb(status, label):
-    last = [0.0]
-
-    async def cb(cur, total):
-        now = time.monotonic()
-        if cur < total and now - last[0] < 4:
-            return
-        last[0] = now
-        try:
-            await status.edit_text(f"{label} {cur * 100 / max(total, 1):.0f}%  "
-                                   f"({cur / 1e6:.0f}/{total / 1e6:.0f} Mo)")
-        except Exception:
-            pass
-    return cb
-
-
-async def fetch(c, msg, dest: Path, progress=None):
-    path = Path(await c.download_media(msg, file_name=str(dest), progress=progress))
-    if path != dest:
-        path.rename(dest)
 
 
 TEXT_CODECS = {"subrip": "srt", "srt": "srt", "webvtt": "srt", "mov_text": "srt",
@@ -210,6 +158,38 @@ async def run_job(c, chat_id, mid, action, extra=None):
             log.exception("db log failed")
 
 
+async def wake_worker():
+    """Réveille le serveur d'encodage (il dort sur l'offre gratuite)."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as s:
+            async with s.get(f"{WORKER_URL}/wake") as r:
+                await r.read()
+    except Exception as e:
+        log.warning("Réveil de l'encodeur : %s", e)
+
+
+async def dispatch(c, chat_id, mid, action, extra=None):
+    """Tâches lourdes -> file Neon + serveur d'encodage ; le reste -> traité ici."""
+    if not (WORKER_URL and is_heavy(action)):
+        return await run_job(c, chat_id, mid, action, extra)
+    try:
+        peer = await c.resolve_peer(chat_id)
+        extra_id, ext = (extra[0].id, extra[1]) if extra else (None, "")
+        ahead = await pool.fetchval("SELECT count(*) FROM heavy_jobs WHERE status IN ('queued','running')")
+        status = await c.send_message(
+            chat_id, "📥 Envoyé au serveur d'encodage"
+            + (f" ({ahead} tâche(s) avant la tienne)" if ahead else "")
+            + "…\n💤 S'il dormait, il démarre (environ 1 min).")
+        await pool.execute(
+            """INSERT INTO heavy_jobs(chat_id,access_hash,video_msg_id,extra_msg_id,extra_ext,action,status_msg_id)
+               VALUES($1,$2,$3,$4,$5,$6,$7)""",
+            chat_id, getattr(peer, "access_hash", 0), mid, extra_id, ext, action, status.id)
+        asyncio.create_task(wake_worker())
+    except Exception:
+        log.exception("envoi à l'encodeur impossible, traitement local")
+        await run_job(c, chat_id, mid, action, extra)
+
+
 COMMANDS = [
     ("menu", "Afficher toutes les actions pour la dernière vidéo"),
     ("compresser", "Compresser (360p / 480p / 720p)"),
@@ -277,7 +257,7 @@ async def cmd_action(c, m):
         await m.reply_text(PROMPTS[action])
     else:
         await m.reply_text("🚀 C'est parti")
-        asyncio.create_task(run_job(c, m.chat.id, mid, action))
+        asyncio.create_task(dispatch(c, m.chat.id, mid, action))
 
 
 @app.on_message(filters.command("historique") & owner)
@@ -319,7 +299,7 @@ async def on_cb(c, q):
                 else "Envoie maintenant le fichier de sous-titres (.srt, .ass, .vtt) 💬")
     else:
         await q.message.edit_text("🚀 C'est parti")
-        asyncio.create_task(run_job(c, chat_id, mid, action))
+        asyncio.create_task(dispatch(c, chat_id, mid, action))
     await q.answer()
 
 
@@ -340,7 +320,7 @@ async def on_extra(c, m):
         if ext not in SUB_EXT:
             return await m.reply_text("Il me faut un fichier .srt, .ass ou .vtt")
     await pool.execute("DELETE FROM pending WHERE user_id=$1", m.from_user.id)
-    asyncio.create_task(run_job(c, row["chat_id"], row["msg_id"], row["action"], (m, ext.lower())))
+    asyncio.create_task(dispatch(c, row["chat_id"], row["msg_id"], row["action"], (m, ext.lower())))
 
 
 @app.on_message(filters.private, group=-1)
@@ -366,6 +346,8 @@ async def main():
 
     await pool.execute("""CREATE TABLE IF NOT EXISTS last_video(
         user_id BIGINT PRIMARY KEY, chat_id BIGINT, msg_id INT)""")
+
+    await pool.execute(HEAVY_DDL)
 
     web_app = web.Application()
     web_app.router.add_get("/", health)

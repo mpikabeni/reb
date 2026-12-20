@@ -1,8 +1,30 @@
 services:
+  # 1) Le bot (menus, copie rapide, extraction...)
   - type: web
     name: video-bot
     runtime: docker
     plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: WORKER_URL        # ex: https://video-encoder-xxxx.onrender.com
+        sync: false
+
+  # 2) Le serveur d'encodage (compression + sous-titres incrustés)
+  - type: web
+    name: video-encoder
+    runtime: docker
+    plan: free
+    dockerCommand: python worker.py
     healthCheckPath: /health
     envVars:
       - key: API_ID
