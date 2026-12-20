@@ -24,6 +24,8 @@ PORT = int(os.getenv("PORT", "10000"))
 # URL du serveur d'encodage (optionnel). Vide = tout est encodé ici, comme avant.
 WORKER_URL = os.getenv("WORKER_URL", "").rstrip("/")
 CANCEL_KEY = cancel_key(BOT_TOKEN)
+SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")  # fourni par Render
+KEEPALIVE = os.getenv("KEEPALIVE", "1") != "0"               # mettre KEEPALIVE=0 pour désactiver
 
 # Une seule boucle asyncio, créée AVANT le Client (sinon Pyrogram n'en voit pas la même)
 loop = asyncio.new_event_loop()
@@ -493,6 +495,23 @@ async def health(_):
     return web.Response(text="ok")
 
 
+async def keepalive():
+    """Render (offre gratuite) endort le service après 15 min sans requête HTTP entrante.
+    Les messages Telegram n'en font pas partie : on s'appelle soi-même toutes les 4 min."""
+    if not (SELF_URL and KEEPALIVE):
+        log.info("Keepalive désactivé (RENDER_EXTERNAL_URL vide ou KEEPALIVE=0)")
+        return
+    log.info("Keepalive actif : ping de %s/health toutes les 4 min", SELF_URL)
+    async with aiohttp.ClientSession() as s:
+        while True:
+            await asyncio.sleep(240)
+            try:
+                async with s.get(f"{SELF_URL}/health", timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    await r.read()
+            except Exception as e:
+                log.warning("Keepalive : %s", e)
+
+
 async def main():
     global pool
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3,
@@ -520,7 +539,9 @@ async def main():
     await app.set_bot_commands([BotCommand(n, d) for n, d in COMMANDS])
     me = await app.get_me()
     log.info("Bot démarré : @%s | OWNER_ID=%s", me.username, OWNER_ID)
+    ka = asyncio.create_task(keepalive())
     await idle()
+    ka.cancel()
     await app.stop()
 
 
