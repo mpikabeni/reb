@@ -1,12 +1,17 @@
 import asyncio
 import hashlib
 import html
+import inspect
+import logging
 import os
 import time
 from pathlib import Path
 
 from pyrogram.enums import ParseMode
+from pyrogram.file_id import FileId
 from pyrogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup as KB
+
+log = logging.getLogger("common")
 
 BASE = ["-map_metadata", "0", "-threads", "0"]
 
@@ -15,6 +20,7 @@ X264_PRESET = os.getenv("X264_PRESET", "ultrafast")          # ultrafast = le pl
 COMPRESS_CRF = os.getenv("COMPRESS_CRF", "31")               # plus haut = fichier plus petit
 BURN_MAX_HEIGHT = int(os.getenv("BURN_MAX_HEIGHT", "720"))   # sous-titres incrustés : 0 = taille d'origine
 BURN_CRF = os.getenv("BURN_CRF", "27")
+DL_PARTS = int(os.getenv("DL_PARTS", "4"))                   # connexions parallèles pour télécharger (1 = désactivé)
 
 HEAVY_DDL = """CREATE TABLE IF NOT EXISTS heavy_jobs(
     id SERIAL PRIMARY KEY, chat_id BIGINT, access_hash BIGINT, video_msg_id INT,
@@ -242,7 +248,60 @@ def summary(in_size, out_size, t_dl, t_work, t_up=None, icon="⚙️") -> str:
 
 # ───────────────────────────── Fichiers & ffmpeg ─────────────────────────────
 
-async def fetch(c, msg, dest: Path, progress=None):
+def new_loop():
+    """Boucle asyncio : uvloop si disponible (nettement plus rapide), sinon asyncio standard."""
+    try:
+        import uvloop
+        return uvloop.new_event_loop()
+    except ImportError:
+        return asyncio.new_event_loop()
+
+
+CHUNK = 1024 * 1024          # taille d'un bloc GetFile de Telegram
+MIN_PARALLEL = 8 * CHUNK     # en dessous, un téléchargement normal suffit
+
+
+async def _parallel_download(c, media, dest: Path, size: int, progress, parts: int):
+    """Pyrogram télécharge par défaut un seul bloc de 1 Mo à la fois (une seule connexion).
+    Ici le fichier est découpé en `parts` tranches téléchargées en même temps, chacune sur sa
+    propre connexion, et écrites à leur place dans le fichier."""
+    fid = FileId.decode(media.file_id)
+    total_chunks = -(-size // CHUNK)
+    per = -(-total_chunks // min(parts, total_chunks))
+    ranges = [(i, min(per, total_chunks - i)) for i in range(0, total_chunks, per)]
+    done = 0
+    with open(dest, "wb") as f:
+        f.truncate(size)
+
+    async def part(start: int, n: int):
+        nonlocal done
+        with open(dest, "r+b") as f:
+            f.seek(start * CHUNK)
+            async for chunk in c.get_file(fid, size, limit=n, offset=start):
+                f.write(chunk)
+                done += len(chunk)
+                if progress:
+                    r = progress(min(done, size), size)
+                    if inspect.isawaitable(r):
+                        await r
+
+    await asyncio.gather(*(part(s, n) for s, n in ranges))
+    if done != size:
+        raise RuntimeError(f"téléchargement incomplet ({done}/{size} octets)")
+
+
+async def fetch(c, msg, dest: Path, progress=None, parts: int = DL_PARTS):
+    """Télécharge le média d'un message vers `dest`, en parallèle si le fichier est gros.
+    En cas de souci avec le mode parallèle, on retombe sur le téléchargement normal."""
+    media = getattr(msg, msg.media.value, None) if msg.media else None
+    size = getattr(media, "file_size", 0) or 0
+    if media is not None and parts > 1 and size >= MIN_PARALLEL:
+        try:
+            await _parallel_download(c, media, dest, size, progress, parts)
+            return
+        except Exception as e:      # l'annulation (CancelledError) n'est pas attrapée ici
+            log.warning("Téléchargement parallèle impossible (%s), mode normal", e)
+            dest.unlink(missing_ok=True)
     path = Path(await c.download_media(msg, file_name=str(dest), progress=progress))
     if path != dest:
         path.rename(dest)

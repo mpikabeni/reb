@@ -9,8 +9,8 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import BotCommand, InlineKeyboardButton as B, InlineKeyboardMarkup as KB
 
 from common import (HEAVY_DDL, LINE, SPIN, Status, build_args, cancel_key, cancel_kb, clock, esc,
-                    fetch, is_heavy, probe_duration, run_ffmpeg, safe_edit, steps_for, summary,
-                    title_of)
+                    fetch, is_heavy, new_loop, probe_duration, run_ffmpeg, safe_edit, steps_for,
+                    summary, title_of)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -26,14 +26,16 @@ WORKER_URL = os.getenv("WORKER_URL", "").rstrip("/")
 CANCEL_KEY = cancel_key(BOT_TOKEN)
 SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")  # fourni par Render
 KEEPALIVE = os.getenv("KEEPALIVE", "1") != "0"               # mettre KEEPALIVE=0 pour désactiver
+# PREWAKE=1 : réveille l'encodeur dès qu'une vidéo arrive (gagne ~1 min), mais consomme des heures Render
+PREWAKE = os.getenv("PREWAKE", "0") == "1"
 
 # Une seule boucle asyncio, créée AVANT le Client (sinon Pyrogram n'en voit pas la même)
-loop = asyncio.new_event_loop()
+loop = new_loop()
 asyncio.set_event_loop(loop)
 
 # max_concurrent_transmissions : téléchargement/envoi en parallèle (plus rapide)
 app = Client("videobot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             in_memory=True, max_concurrent_transmissions=4, parse_mode=ParseMode.HTML)
+             in_memory=True, max_concurrent_transmissions=8, parse_mode=ParseMode.HTML)
 pool: asyncpg.Pool
 lock = asyncio.Semaphore(1)  # un seul traitement à la fois (économise la RAM/CPU)
 
@@ -208,6 +210,21 @@ async def wake_worker() -> bool:
     except Exception as e:
         log.warning("Réveil de l'encodeur : %s", e)
         return False
+
+
+_last_prewake = 0.0
+BG: set = set()      # garde une référence aux tâches de fond (sinon Python peut les ramasser)
+
+
+def prewake():
+    """Réveille l'encodeur en avance (au plus une fois toutes les 10 min)."""
+    global _last_prewake
+    if not (WORKER_URL and PREWAKE) or time.monotonic() - _last_prewake < 600:
+        return
+    _last_prewake = time.monotonic()
+    t = asyncio.create_task(wake_worker())
+    BG.add(t)
+    t.add_done_callback(BG.discard)
 
 
 def queue_text(action: str, ahead: int) -> str:
@@ -427,6 +444,7 @@ async def on_video(_, m):
         """INSERT INTO last_video(user_id,chat_id,msg_id) VALUES($1,$2,$3)
            ON CONFLICT (user_id) DO UPDATE SET chat_id=$2,msg_id=$3""",
         m.from_user.id, m.chat.id, m.id)
+    prewake()
     await m.reply_text(f"🎬 <b>Vidéo reçue !</b>\n{describe(m)}\n{LINE}\n{MENU_TEXT}",
                        reply_markup=menu(m.id), quote=True)
 

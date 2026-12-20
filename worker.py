@@ -9,8 +9,8 @@ from aiohttp import web
 from pyrogram import Client, idle
 from pyrogram.enums import ParseMode
 
-from common import (HEAVY_DDL, Status, build_args, cancel_key, esc, fetch, probe_duration,
-                    run_ffmpeg, steps_for, summary, title_of)
+from common import (HEAVY_DDL, Status, build_args, cancel_key, esc, fetch, new_loop,
+                    probe_duration, run_ffmpeg, steps_for, summary, title_of)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("encoder")
@@ -24,12 +24,12 @@ PORT = int(os.getenv("PORT", "10000"))
 SELF_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")  # fourni par Render
 CANCEL_KEY = cancel_key(BOT_TOKEN)
 
-loop = asyncio.new_event_loop()
+loop = new_loop()
 asyncio.set_event_loop(loop)
 
 # no_updates : l'encodeur n'écoute pas les messages (c'est le rôle du bot), il envoie seulement
 app = Client("encoder", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             in_memory=True, no_updates=True, max_concurrent_transmissions=4,
+             in_memory=True, no_updates=True, max_concurrent_transmissions=8,
              parse_mode=ParseMode.HTML)
 pool: asyncpg.Pool
 wake = asyncio.Event()
