@@ -1,8 +1,15 @@
 import asyncio
+import os
 import time
 from pathlib import Path
 
 BASE = ["-map_metadata", "0", "-threads", "0"]
+
+# Réglages d'encodage, modifiables via les variables d'environnement Render :
+X264_PRESET = os.getenv("X264_PRESET", "ultrafast")          # ultrafast = le plus rapide
+COMPRESS_CRF = os.getenv("COMPRESS_CRF", "31")               # plus haut = fichier plus petit
+BURN_MAX_HEIGHT = int(os.getenv("BURN_MAX_HEIGHT", "720"))   # sous-titres incrustés : 0 = taille d'origine
+BURN_CRF = os.getenv("BURN_CRF", "27")
 
 HEAVY_DDL = """CREATE TABLE IF NOT EXISTS heavy_jobs(
     id SERIAL PRIMARY KEY, chat_id BIGINT, access_hash BIGINT, video_msg_id INT,
@@ -22,7 +29,7 @@ def build_args(action: str, ext: str) -> list[str]:
         h = int(action[1:])
         return ["-i", "in.mkv", "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", *BASE,
                 "-vf", f"scale=-2:'min({h},ih)':flags=fast_bilinear", "-pix_fmt", "yuv420p",
-                "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
+                "-c:v", "libx264", "-preset", X264_PRESET, "-crf", COMPRESS_CRF,
                 "-c:a", "aac", "-b:a", "96k", "-c:s", "copy", "out.mkv"]
     if action == "noaudio":      # copie pure, quasi instantané
         return ["-i", "in.mkv", "-map", "0:v", "-map", "0:s?", "-map", "0:t?", *BASE,
@@ -38,9 +45,12 @@ def build_args(action: str, ext: str) -> list[str]:
         codec = "ass" if ext in (".ass", ".ssa") else "srt"
         return ["-i", "in.mkv", "-i", f"extra{ext}", "-map", "0:v", "-map", "0:a?", "-map", "1:0",
                 "-map", "0:s?", "-map", "0:t?", *BASE, "-c", "copy", "-c:s:0", codec, "out.mkv"]
-    if action == "subhard":      # réencodage obligatoire
-        return ["-i", "in.mkv", "-vf", f"subtitles=extra{ext}", "-map", "0:v:0", "-map", "0:a?", *BASE,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-c:a", "copy", "out.mkv"]
+    if action == "subhard":      # réencodage obligatoire (réduit à BURN_MAX_HEIGHT pour aller plus vite)
+        scale = (f"scale=-2:'min({BURN_MAX_HEIGHT},ih)':flags=fast_bilinear,"
+                 if BURN_MAX_HEIGHT > 0 else "")
+        return ["-i", "in.mkv", "-vf", f"{scale}subtitles=extra{ext}", "-map", "0:v:0", "-map", "0:a?",
+                *BASE, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", X264_PRESET,
+                "-crf", BURN_CRF, "-c:a", "copy", "out.mkv"]
     raise ValueError(action)
 
 
