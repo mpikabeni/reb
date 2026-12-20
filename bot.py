@@ -5,9 +5,12 @@ import aiohttp
 import asyncpg
 from aiohttp import web
 from pyrogram import Client, filters, idle
+from pyrogram.enums import ParseMode
 from pyrogram.types import BotCommand, InlineKeyboardButton as B, InlineKeyboardMarkup as KB
 
-from common import HEAVY_DDL, fetch, fmt, is_heavy, build_args, progress_cb  # noqa: F401
+from common import (HEAVY_DDL, LINE, SPIN, Status, build_args, cancel_key, cancel_kb, clock, esc,
+                    fetch, is_heavy, probe_duration, run_ffmpeg, safe_edit, steps_for, summary,
+                    title_of)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bot")
@@ -20,6 +23,7 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 PORT = int(os.getenv("PORT", "10000"))
 # URL du serveur d'encodage (optionnel). Vide = tout est encodé ici, comme avant.
 WORKER_URL = os.getenv("WORKER_URL", "").rstrip("/")
+CANCEL_KEY = cancel_key(BOT_TOKEN)
 
 # Une seule boucle asyncio, créée AVANT le Client (sinon Pyrogram n'en voit pas la même)
 loop = asyncio.new_event_loop()
@@ -27,9 +31,13 @@ asyncio.set_event_loop(loop)
 
 # max_concurrent_transmissions : téléchargement/envoi en parallèle (plus rapide)
 app = Client("videobot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             in_memory=True, max_concurrent_transmissions=4)
+             in_memory=True, max_concurrent_transmissions=4, parse_mode=ParseMode.HTML)
 pool: asyncpg.Pool
 lock = asyncio.Semaphore(1)  # un seul traitement à la fois (économise la RAM/CPU)
+
+# Tâches annulables : (chat_id, id du message d'état) -> tâche asyncio
+LOCAL: dict[tuple[int, int], asyncio.Task] = {}      # traitements faits ici
+WAKE_ANIM: dict[tuple[int, int], asyncio.Task] = {}  # animation « réveil du serveur »
 
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt")
 # Bot 100 % personnel : tout ce qui ne vient pas de OWNER_ID est ignoré en silence
@@ -49,15 +57,34 @@ def menu(mid: int) -> KB:
         [B("🔊 Ajouter / remplacer audio", f"addaudio:{mid}")],
         [B("📄 Extraire les sous-titres", f"extsub:{mid}")],
         [B("💬 Ajouter sous-titres", f"subsoft:{mid}"), B("🔥 Incrustés (lent)", f"subhard:{mid}")],
+        [B("✖️ Fermer", f"close:{mid}")],
     ])
+
+
+def abort_kb(mid: int) -> KB:
+    return KB([[B("✖️ Annuler", f"abort:{mid}")]])
+
+
+MENU_TEXT = "✨ <b>Que veux-tu faire avec cette vidéo ?</b>"
+
+
+def describe(m) -> str:
+    v = m.video or m.document
+    name = getattr(v, "file_name", None) or "video"
+    bits = [f"📦 {(getattr(v, 'file_size', 0) or 0) / 1e6:.1f} Mo"]
+    if getattr(v, "duration", 0):
+        bits.append(f"⏱ {clock(v.duration)}")
+    if getattr(v, "width", 0) and getattr(v, "height", 0):
+        bits.append(f"📐 {v.width}×{v.height}")
+    return f"🎞 <code>{esc(name)}</code>\n" + " · ".join(bits)
 
 
 TEXT_CODECS = {"subrip": "srt", "srt": "srt", "webvtt": "srt", "mov_text": "srt",
                "text": "srt", "ass": "ass", "ssa": "ass"}
 
 
-async def extract_subs(c, chat_id, mid, tmp: Path, stem: str, status):
-    await status.edit_text("🔎 Recherche des sous-titres…")
+async def extract_subs(c, chat_id, mid, tmp: Path, stem: str, st: Status):
+    await st.step(1, "Recherche des pistes de sous-titres…")
     p = await asyncio.create_subprocess_exec(
         "ffprobe", "-v", "error", "-select_streams", "s",
         "-show_entries", "stream=codec_name:stream_tags=language,title", "-of", "json", "in.mkv",
@@ -70,29 +97,25 @@ async def extract_subs(c, chat_id, mid, tmp: Path, stem: str, status):
         return
 
     args, files, skipped = [], [], []
-    for i, st in enumerate(streams):
-        codec = st.get("codec_name", "?")
-        tags = st.get("tags") or {}
+    for i, s in enumerate(streams):
+        codec = s.get("codec_name", "?")
+        tags = s.get("tags") or {}
         lang = tags.get("language", "und")
         kind = TEXT_CODECS.get(codec)
         if not kind:
-            skipped.append(f"piste {i + 1} ({codec}, {lang})")
+            skipped.append(esc(f"piste {i + 1} ({codec}, {lang})"))
             continue
         tmp_name = f"sub{i}.{kind}"
         args += ["-map", f"0:s:{i}", "-c:s", kind, tmp_name]
         files.append((tmp_name, f"{stem}.{lang}.{i + 1}.{kind}", f"{lang} {tags.get('title', '')}".strip()))
 
     if files:
-        await status.edit_text("⚙️ Extraction…")
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i", "in.mkv", *args,
-            cwd=tmp, stderr=asyncio.subprocess.PIPE)
-        _, err = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(err.decode(errors="ignore")[-700:])
+        await st.step(1, f"Extraction de {len(files)} piste(s)…")
+        await run_ffmpeg(tmp, ["-i", "in.mkv", *args])
+        await st.step(2, "Envoi des fichiers…")
         for tmp_name, send_name, cap in files:
             await c.send_document(chat_id, str(tmp / tmp_name), file_name=send_name,
-                                  caption=f"📄 {cap}", reply_to_message_id=mid)
+                                  caption=f"📄 {esc(cap)}", reply_to_message_id=mid)
     if skipped:
         await c.send_message(
             chat_id, "⚠️ Sous-titres en image (PGS/DVD), impossibles à extraire en texte :\n- "
@@ -100,18 +123,25 @@ async def extract_subs(c, chat_id, mid, tmp: Path, stem: str, status):
 
 
 async def run_job(c, chat_id, mid, action, extra=None):
-    status = await c.send_message(chat_id, "⏳ En file d'attente…")
+    msg = await c.send_message(chat_id, "⏳ Préparation…")
+    st = Status(msg, title_of(action), steps_for(action))
+    st.note = "En attente de mon tour (un traitement à la fois)…" if lock.locked() else ""
+    LOCAL[(chat_id, msg.id)] = asyncio.current_task()
+    await st.start()
     tmp = Path(tempfile.mkdtemp(prefix="job_"))
     in_size = out_size = 0
     state = "ok"
     try:
         async with lock:
+            await st.step(0)
             t0 = time.monotonic()
             vmsg = await c.get_messages(chat_id, mid)
             media = vmsg.video or vmsg.document
+            if not media:
+                raise RuntimeError("Vidéo introuvable (message supprimé ?)")
             stem = Path(getattr(media, "file_name", None) or "video").stem
             ext = ""
-            jobs = [fetch(c, vmsg, tmp / "in.mkv", progress_cb(status, "⬇️ Téléchargement"))]
+            jobs = [fetch(c, vmsg, tmp / "in.mkv", st.cb)]
             if extra:
                 emsg, ext = extra
                 jobs.append(fetch(c, emsg, tmp / f"extra{ext}"))
@@ -120,35 +150,43 @@ async def run_job(c, chat_id, mid, action, extra=None):
             t1 = time.monotonic()
 
             if action == "extsub":
-                await extract_subs(c, chat_id, mid, tmp, stem, status)
-                await status.delete()
+                await extract_subs(c, chat_id, mid, tmp, stem, st)
+                await st.delete()
                 return
 
-            slow = action.startswith("c") or action == "subhard"
-            await status.edit_text("⚙️ Réencodage (lent sur serveur gratuit)…" if slow
-                                   else "⚙️ Traitement (copie rapide)…")
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                *build_args(action, ext), cwd=tmp, stderr=asyncio.subprocess.PIPE)
-            _, err = await proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(err.decode(errors="ignore")[-700:])
+            slow = is_heavy(action)
+            await st.step(1, "Réencodage : lent sur un serveur gratuit" if slow
+                          else "Copie rapide, quelques secondes")
+            dur = await probe_duration(tmp)
+            await run_ffmpeg(tmp, build_args(action, ext), st.set_ratio, dur)
             t2 = time.monotonic()
 
             out = tmp / "out.mkv"
             out_size = out.stat().st_size
-            await c.send_document(
+            await st.step(2)
+            icon = "🗜" if slow else "⚙️"
+            sent = await c.send_document(
                 chat_id, str(out), force_document=True,
                 file_name=f"{stem}_{action}.mkv", reply_to_message_id=mid,
-                progress=progress_cb(status, "⬆️ Envoi"),
-                caption=(f"✅ {in_size / 1e6:.1f} Mo → {out_size / 1e6:.1f} Mo\n"
-                         f"⬇️ {fmt(t1 - t0)} · ⚙️ {fmt(t2 - t1)} · ⬆️ {fmt(time.monotonic() - t2)}"))
-        await status.delete()
+                progress=st.cb, parse_mode=ParseMode.HTML,
+                caption=summary(in_size, out_size, t1 - t0, t2 - t1, None, icon))
+            t3 = time.monotonic()
+            try:   # on complète la légende avec le vrai temps d'envoi
+                await sent.edit_caption(summary(in_size, out_size, t1 - t0, t2 - t1, t3 - t2, icon),
+                                        parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        await st.delete()
+    except asyncio.CancelledError:
+        state = "cancelled"
+        await st.finish("🚫 <b>Annulé</b>\n<i>Rien n'a été envoyé.</i>")
     except Exception as e:
         state = "error"
         log.exception("job failed")
-        await status.edit_text(f"❌ Erreur :\n{str(e)[-700:]}")
+        await st.finish(f"❌ <b>Erreur</b>\n<code>{esc(str(e)[-700:])}</code>")
     finally:
+        st.stop()
+        LOCAL.pop((chat_id, msg.id), None)
         shutil.rmtree(tmp, ignore_errors=True)
         try:
             await pool.execute(
@@ -158,14 +196,40 @@ async def run_job(c, chat_id, mid, action, extra=None):
             log.exception("db log failed")
 
 
-async def wake_worker():
+async def wake_worker() -> bool:
     """Réveille le serveur d'encodage (il dort sur l'offre gratuite)."""
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as s:
             async with s.get(f"{WORKER_URL}/wake") as r:
                 await r.read()
+        return True
     except Exception as e:
         log.warning("Réveil de l'encodeur : %s", e)
+        return False
+
+
+def queue_text(action: str, ahead: int) -> str:
+    pos = f"🧮 {ahead} tâche(s) avant la tienne" if ahead else "🥇 Tu es en tête de file"
+    return f"📥 <b>{title_of(action)}</b>\n{LINE}\n📡 Envoyé au serveur d'encodage\n{pos}"
+
+
+async def wait_animation(msg, base: str, wake: asyncio.Task, ahead: int):
+    """Anime le message pendant que le serveur d'encodage se réveille."""
+    await asyncio.wait({wake}, timeout=2)      # s'il est déjà éveillé, pas d'animation inutile
+    t0, i = time.monotonic(), 0
+    while not wake.done():
+        await safe_edit(
+            msg, f"{base}\n\n💤 <b>Réveil du serveur</b> {SPIN[i % len(SPIN)]} "
+                 f"{clock(time.monotonic() - t0)}\n<i>Il peut dormir jusqu'à ~1 min…</i>",
+            cancel_kb(msg.id))
+        i += 1
+        await asyncio.sleep(2.5)
+    if not wake.result():
+        await safe_edit(msg, base + "\n\n⚠️ <i>Serveur injoignable pour l'instant : "
+                                    "ta tâche reste en file.</i>", cancel_kb(msg.id))
+    elif ahead:    # sinon l'encodeur prend la tâche tout de suite et reprend la main sur le message
+        await safe_edit(msg, base + "\n\n✅ <i>Serveur prêt, en attente de son tour…</i>",
+                        cancel_kb(msg.id))
 
 
 async def dispatch(c, chat_id, mid, action, extra=None):
@@ -176,18 +240,72 @@ async def dispatch(c, chat_id, mid, action, extra=None):
         peer = await c.resolve_peer(chat_id)
         extra_id, ext = (extra[0].id, extra[1]) if extra else (None, "")
         ahead = await pool.fetchval("SELECT count(*) FROM heavy_jobs WHERE status IN ('queued','running')")
-        status = await c.send_message(
-            chat_id, "📥 Envoyé au serveur d'encodage"
-            + (f" ({ahead} tâche(s) avant la tienne)" if ahead else "")
-            + "…\n💤 S'il dormait, il démarre (environ 1 min).")
+        base = queue_text(action, ahead)
+        status = await c.send_message(chat_id, base)
+        try:
+            await status.edit_reply_markup(cancel_kb(status.id))
+        except Exception:
+            pass
         await pool.execute(
             """INSERT INTO heavy_jobs(chat_id,access_hash,video_msg_id,extra_msg_id,extra_ext,action,status_msg_id)
                VALUES($1,$2,$3,$4,$5,$6,$7)""",
             chat_id, getattr(peer, "access_hash", 0), mid, extra_id, ext, action, status.id)
-        asyncio.create_task(wake_worker())
     except Exception:
         log.exception("envoi à l'encodeur impossible, traitement local")
-        await run_job(c, chat_id, mid, action, extra)
+        return await run_job(c, chat_id, mid, action, extra)
+    key = (chat_id, status.id)
+    wake = asyncio.create_task(wake_worker())
+    anim = asyncio.create_task(wait_animation(status, base, wake, ahead))
+    WAKE_ANIM[key] = anim
+    anim.add_done_callback(lambda _t, k=key: WAKE_ANIM.pop(k, None))
+
+
+# ───────────────────────────── Annulation ─────────────────────────────
+
+async def _show_cancelled(chat_id, sid):
+    try:
+        await app.edit_message_text(chat_id, sid, "🚫 <b>Annulé</b>\n<i>Rien n'a été envoyé.</i>")
+    except Exception:
+        pass
+
+
+async def cancel_heavy(chat_id: int, sid: int) -> bool:
+    """Annule une tâche confiée au serveur d'encodage (en file ou en cours)."""
+    row = await pool.fetchrow(
+        "UPDATE heavy_jobs SET status='cancelled' "
+        "WHERE chat_id=$1 AND status_msg_id=$2 AND status='queued' RETURNING id", chat_id, sid)
+    if row:                                   # pas encore commencée : on la retire de la file
+        anim = WAKE_ANIM.pop((chat_id, sid), None)
+        if anim:
+            anim.cancel()
+        await _show_cancelled(chat_id, sid)
+        return True
+    row = await pool.fetchrow(
+        "SELECT id FROM heavy_jobs WHERE chat_id=$1 AND status_msg_id=$2 AND status='running'",
+        chat_id, sid)
+    if not row:
+        return False
+    ok = False                                # en cours : on prévient le serveur d'encodage
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
+            async with s.get(f"{WORKER_URL}/cancel",
+                             params={"id": row["id"], "key": CANCEL_KEY}) as r:
+                ok = (await r.text()) == "ok"
+    except Exception as e:
+        log.warning("Annulation côté encodeur : %s", e)
+    if not ok:                                # injoignable : on marque quand même la tâche annulée
+        await pool.execute("UPDATE heavy_jobs SET status='cancelled' WHERE id=$1 AND status='running'",
+                           row["id"])
+        await _show_cancelled(chat_id, sid)
+    return True                               # (si ok, c'est l'encodeur qui met le message à jour)
+
+
+async def cancel_status(chat_id: int, sid: int) -> bool:
+    t = LOCAL.get((chat_id, sid))
+    if t and not t.done():
+        t.cancel()
+        return True
+    return await cancel_heavy(chat_id, sid)
 
 
 COMMANDS = [
@@ -199,14 +317,23 @@ COMMANDS = [
     ("ajouter_soustitres", "Ajouter des sous-titres (piste)"),
     ("incruster", "Incruster des sous-titres dans l'image (lent)"),
     ("extraire", "Extraire les sous-titres en fichiers"),
+    ("annuler", "Annuler l'attente d'un fichier et les tâches en cours"),
     ("historique", "Voir les 10 derniers traitements"),
     ("help", "Aide"),
 ]
 CMD_ACTION = {"sans_audio": "noaudio", "sans_soustitres": "nosub", "ajouter_audio": "addaudio",
               "ajouter_soustitres": "subsoft", "incruster": "subhard", "extraire": "extsub"}
-PROMPTS = {"addaudio": "Envoie maintenant le fichier audio 🔊",
-           "subsoft": "Envoie maintenant le fichier de sous-titres (.srt, .ass, .vtt) 💬",
-           "subhard": "Envoie maintenant le fichier de sous-titres (.srt, .ass, .vtt) 💬"}
+PROMPTS = {"addaudio": "🔊 <b>Envoie maintenant le fichier audio</b>\n<i>mp3, m4a, ogg, message vocal…</i>",
+           "subsoft": "💬 <b>Envoie maintenant le fichier de sous-titres</b>\n<i>.srt · .ass · .vtt</i>",
+           "subhard": "🔥 <b>Envoie maintenant le fichier de sous-titres</b>\n"
+                      "<i>.srt · .ass · .vtt — ils seront incrustés dans l'image (lent)</i>"}
+
+
+async def set_pending(user_id, chat_id, mid, action):
+    await pool.execute(
+        """INSERT INTO pending(user_id,chat_id,msg_id,action) VALUES($1,$2,$3,$4)
+           ON CONFLICT (user_id) DO UPDATE SET chat_id=$2,msg_id=$3,action=$4,created_at=now()""",
+        user_id, chat_id, mid, action)
 
 
 async def target_video(m):
@@ -220,10 +347,14 @@ async def target_video(m):
 
 @app.on_message(filters.command(["start", "help"]) & owner)
 async def start(_, m):
-    lines = "\n".join(f"/{n} - {d}" for n, d in COMMANDS)
-    await m.reply_text("👋 Envoie-moi une vidéo, puis choisis une action (boutons ou commandes).\n"
-                       "Réponds à une vidéo avec une commande pour la viser, sinon c'est la "
-                       "dernière vidéo envoyée. Sortie en .mkv\n\n" + lines)
+    lines = "\n".join(f"/{n} — {d}" for n, d in COMMANDS)
+    await m.reply_text(
+        f"👋 <b>Bienvenue !</b>\n{LINE}\n"
+        "🎬 Envoie-moi une vidéo, puis choisis une action (boutons ou commandes).\n"
+        "↩️ Réponds à une vidéo avec une commande pour la viser, sinon c'est la dernière envoyée.\n"
+        "📤 Sortie en .mkv\n"
+        "✖️ Tu peux tout annuler à tout moment : bouton « Annuler » ou /annuler\n\n"
+        f"⌨️ <b>Commandes</b>\n{lines}")
 
 
 @app.on_message(filters.command("menu") & owner)
@@ -231,7 +362,7 @@ async def cmd_menu(_, m):
     mid = await target_video(m)
     if not mid:
         return await m.reply_text("Envoie d'abord une vidéo 🎬")
-    await m.reply_text("Que veux-tu faire avec cette vidéo ?", reply_markup=menu(mid))
+    await m.reply_text(MENU_TEXT, reply_markup=menu(mid))
 
 
 @app.on_message(filters.command("compresser") & owner)
@@ -239,8 +370,9 @@ async def cmd_compress(_, m):
     mid = await target_video(m)
     if not mid:
         return await m.reply_text("Envoie d'abord une vidéo 🎬")
-    await m.reply_text("Quelle qualité ?", reply_markup=KB([[
-        B("360p", f"c360:{mid}"), B("480p", f"c480:{mid}"), B("720p", f"c720:{mid}")]]))
+    await m.reply_text("🗜 <b>Quelle qualité ?</b>", reply_markup=KB([
+        [B("360p", f"c360:{mid}"), B("480p", f"c480:{mid}"), B("720p", f"c720:{mid}")],
+        [B("✖️ Fermer", f"close:{mid}")]]))
 
 
 @app.on_message(filters.command(list(CMD_ACTION)) & owner)
@@ -250,14 +382,28 @@ async def cmd_action(c, m):
     if not mid:
         return await m.reply_text("Envoie d'abord une vidéo 🎬 (ou réponds à une vidéo avec la commande).")
     if action in PROMPTS:
-        await pool.execute(
-            """INSERT INTO pending(user_id,chat_id,msg_id,action) VALUES($1,$2,$3,$4)
-               ON CONFLICT (user_id) DO UPDATE SET chat_id=$2,msg_id=$3,action=$4,created_at=now()""",
-            m.from_user.id, m.chat.id, mid, action)
-        await m.reply_text(PROMPTS[action])
+        await set_pending(m.from_user.id, m.chat.id, mid, action)
+        await m.reply_text(PROMPTS[action], reply_markup=abort_kb(mid))
     else:
-        await m.reply_text("🚀 C'est parti")
+        await m.reply_text("🚀 <b>C'est parti !</b>")
         asyncio.create_task(dispatch(c, m.chat.id, mid, action))
+
+
+@app.on_message(filters.command("annuler") & owner)
+async def cmd_cancel(_, m):
+    n = 0
+    res = await pool.execute("DELETE FROM pending WHERE user_id=$1", m.from_user.id)
+    n += int(res.split()[-1])
+    for (cid, sid), t in list(LOCAL.items()):
+        if cid == m.chat.id and not t.done():
+            t.cancel()
+            n += 1
+    rows = await pool.fetch("SELECT status_msg_id FROM heavy_jobs WHERE chat_id=$1 "
+                            "AND status IN ('queued','running')", m.chat.id)
+    for r in rows:
+        if await cancel_heavy(m.chat.id, r["status_msg_id"]):
+            n += 1
+    await m.reply_text(f"🚫 <b>{n} élément(s) annulé(s)</b>" if n else "Rien à annuler 🙂")
 
 
 @app.on_message(filters.command("historique") & owner)
@@ -266,10 +412,11 @@ async def cmd_history(_, m):
                             "ORDER BY id DESC LIMIT 10")
     if not rows:
         return await m.reply_text("Aucun traitement pour l'instant.")
-    lines = [f"{'✅' if r['status'] == 'ok' else '❌'} {r['action']} · "
+    icons = {"ok": "✅", "cancelled": "🚫"}
+    lines = [f"{icons.get(r['status'], '❌')} <code>{r['action']}</code> · "
              f"{r['in_size'] / 1e6:.0f}→{r['out_size'] / 1e6:.0f} Mo · "
              f"{r['created_at']:%d/%m %H:%M}" for r in rows]
-    await m.reply_text("🕘 Derniers traitements :\n" + "\n".join(lines))
+    await m.reply_text(f"🕘 <b>Derniers traitements</b>\n{LINE}\n" + "\n".join(lines))
 
 
 @app.on_message(owner & is_video)
@@ -278,27 +425,40 @@ async def on_video(_, m):
         """INSERT INTO last_video(user_id,chat_id,msg_id) VALUES($1,$2,$3)
            ON CONFLICT (user_id) DO UPDATE SET chat_id=$2,msg_id=$3""",
         m.from_user.id, m.chat.id, m.id)
-    await m.reply_text("Que veux-tu faire avec cette vidéo ?", reply_markup=menu(m.id), quote=True)
+    await m.reply_text(f"🎬 <b>Vidéo reçue !</b>\n{describe(m)}\n{LINE}\n{MENU_TEXT}",
+                       reply_markup=menu(m.id), quote=True)
 
 
 @app.on_callback_query(filters.user(OWNER_ID))
 async def on_cb(c, q):
-    action, mid = q.data.split(":")
-    mid = int(mid)
+    action, _, arg = q.data.partition(":")
     chat_id = q.message.chat.id
-    if action in ("addaudio", "subsoft", "subhard"):
-        await pool.execute(
-            """INSERT INTO pending(user_id,chat_id,msg_id,action) VALUES($1,$2,$3,$4)
-               ON CONFLICT (user_id) DO UPDATE SET chat_id=$2,msg_id=$3,action=$4,created_at=now()""",
-            q.from_user.id, chat_id, mid, action)
-        if action == "subhard":
-            await q.message.edit_text("Envoie maintenant le fichier de sous-titres (.srt, .ass, .vtt) 💬")
-        else:
-            await q.message.edit_text(
-                "Envoie maintenant le fichier audio 🔊" if action == "addaudio"
-                else "Envoie maintenant le fichier de sous-titres (.srt, .ass, .vtt) 💬")
+
+    if action == "cancel":                    # ✖️ Annuler pendant une tâche
+        ok = await cancel_status(chat_id, int(arg))
+        return await q.answer("🚫 Annulation en cours…" if ok else "Cette tâche est déjà terminée.")
+
+    if action == "close":                     # ✖️ Fermer un menu
+        await q.answer()
+        try:
+            return await q.message.delete()
+        except Exception:
+            return
+
+    if action == "abort":                     # ✖️ Annuler l'attente d'un fichier
+        res = await pool.execute("DELETE FROM pending WHERE user_id=$1", q.from_user.id)
+        if res.endswith(" 0"):
+            await q.answer("Déjà pris en charge.")
+            return await safe_edit(q.message, "✅ <i>Fichier déjà reçu.</i>")
+        await q.answer("Annulé")
+        return await safe_edit(q.message, "🚫 <b>Annulé</b>\n<i>Relance avec /menu quand tu veux.</i>")
+
+    mid = int(arg)
+    if action in PROMPTS:
+        await set_pending(q.from_user.id, chat_id, mid, action)
+        await q.message.edit_text(PROMPTS[action], reply_markup=abort_kb(mid))
     else:
-        await q.message.edit_text("🚀 C'est parti")
+        await q.message.edit_text("🚀 <b>C'est parti !</b>")
         asyncio.create_task(dispatch(c, chat_id, mid, action))
     await q.answer()
 
